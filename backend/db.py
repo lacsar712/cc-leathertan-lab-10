@@ -94,9 +94,38 @@ CREATE TABLE IF NOT EXISTS tan_cert(
   status TEXT NOT NULL,
   note TEXT,
   actor TEXT,
+  signed_at TEXT,
+  frozen INTEGER NOT NULL DEFAULT 0,
+  freeze_reason TEXT,
+  handover_no TEXT,
   created_at TEXT,
   updated_at TEXT
 );
+CREATE TABLE IF NOT EXISTS cert_sign_off(
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  cert_id INTEGER NOT NULL,
+  cert_no TEXT NOT NULL,
+  drum_no TEXT,
+  handover_no TEXT,
+  actor TEXT,
+  freeze_reason TEXT,
+  created_at TEXT
+);
+CREATE UNIQUE INDEX IF NOT EXISTS ux_cert_sign_off_cert ON cert_sign_off(cert_id);
+CREATE TABLE IF NOT EXISTS cert_revoke_pkg(
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  cert_id INTEGER NOT NULL,
+  cert_no TEXT NOT NULL,
+  drum_no TEXT,
+  actor TEXT,
+  reason TEXT,
+  handover_no TEXT,
+  state TEXT NOT NULL,
+  payload TEXT,
+  created_at TEXT,
+  sealed_at TEXT
+);
+
 CREATE TABLE IF NOT EXISTS users(
   id INTEGER PRIMARY KEY AUTOINCREMENT,
   username TEXT UNIQUE NOT NULL,
@@ -121,9 +150,22 @@ def connect() -> sqlite3.Connection:
     return conn
 
 
+CERT_LOCK_COLUMNS = (
+    ("signed_at", "TEXT"),
+    ("frozen", "INTEGER NOT NULL DEFAULT 0"),
+    ("freeze_reason", "TEXT"),
+    ("handover_no", "TEXT"),
+)
+
+
 def ensure_db() -> None:
     with connect() as conn:
         conn.executescript(SCHEMA)
+        # 旧卷宗补列：签收锁字段就地迁移，不重建证印主册
+        have = {row[1] for row in conn.execute("PRAGMA table_info(tan_cert)")}
+        for name, ddl in CERT_LOCK_COLUMNS:
+            if name not in have:
+                conn.execute(f"ALTER TABLE tan_cert ADD COLUMN {name} {ddl}")
         conn.commit()
 
 

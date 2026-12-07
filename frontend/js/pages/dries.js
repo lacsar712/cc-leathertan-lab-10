@@ -31,6 +31,18 @@
         LT.renderReadiness(document.getElementById("readiness-box"), out.readiness);
       } catch (ex) { LT.flash(ex, true); }
     };
+    const btnHang = document.getElementById("btn-hang");
+    if (btnHang) btnHang.onclick = async () => {
+      try {
+        const board = await LT.get("/api/dries/hang-board");
+        const quota = await LT.get("/api/dries/hang-quota");
+        const rows = (board.items || []).map(x =>
+          `<li><span class="chip ${x.color}">${x.state}</span> ${x.dry_no} · 缸=${x.drum_no} · 证=${x.cert_no || "—"}${x.locked ? " · 冻结锁" : ""}</li>`
+        ).join("");
+        document.getElementById("hang-out").innerHTML =
+          `<p class="muted">锁定额度：${quota.locked_certs} · 撤证件：${quota.revoked_certs}</p><ul>${rows}</ul>`;
+      } catch (ex) { LT.flash(ex, true); }
+    };
   }
   function start() {
     bind();

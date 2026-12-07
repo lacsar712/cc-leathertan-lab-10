@@ -32,6 +32,17 @@
       </form>
     </section>
     <section class="card">
+      <h2>证印详情 · 签收 / 回褪</h2>
+      <div class="row">
+        <label>证印 id<input id="detail-id" type="text" placeholder="证印主册 id" /></label>
+        <label>交接单号<input id="detail-handover" type="text" placeholder="客商交接单号" /></label>
+        <button type="button" id="btn-detail">读详情</button>
+        <button type="button" id="btn-signoff" data-write-only>签收落锁</button>
+        <button type="button" id="btn-revert" data-write-only title="已签收证不得回褪可改态，仅入撤证旁路包">回褪（入撤证包）</button>
+      </div>
+      <pre id="detail-out" class="mono"></pre>
+    </section>
+    <section class="card">
       <h2>工序汇总</h2>
       <pre id="summary-box" class="mono"></pre>
     </section>

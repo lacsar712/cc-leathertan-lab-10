@@ -2,9 +2,16 @@
 """皮革鞣制台 · 出厂鞣制签（轧染色牢度/硫变仪/层压抽真空/奶酪盐渍/渥堆翻堆/宝石切向/钟表游丝 禁同骨）。"""
 from __future__ import annotations
 
+import json
 from typing import Any
 
 from db import audit, connect, now_iso
+
+OUTBOUND_STATUSES = ("正式", "已签发")
+
+
+def _is_outbound(row: dict[str, Any] | None) -> bool:
+    return bool(row) and (str(row.get("status") or "") in OUTBOUND_STATUSES or bool(row.get("frozen")))
 
 
 def list_items(limit: int = 200) -> list[dict[str, Any]]:
@@ -58,10 +65,20 @@ def update_status(item_id: int, status: str, actor: str) -> dict[str, Any]:
         raise ValueError("状态不能为空")
     from services.policy import transition_note, validate_status
     validate_status("tan_cert", status)
-    old = get_item(item_id)
-    if not old:
-        raise ValueError("记录不存在")
     with connect() as conn:
+        old = conn.execute("SELECT * FROM tan_cert WHERE id=?", (item_id,)).fetchone()
+        old = dict(old) if old else None
+        if not old:
+            raise ValueError("记录不存在")
+        # 甲：签收后回褪同事务拒写 —— 冻结锁与状态更正在同一事务内判定
+        if old.get("frozen") and status not in OUTBOUND_STATUSES:
+            detail = "签收锁拒回褪：证面保持外发形态，须走撤证旁路包"
+            conn.execute(
+                "INSERT INTO audit_log(table_name, row_id, action, detail, actor, created_at) VALUES (?,?,?,?,?,?)",
+                ("tan_cert", item_id, "revert_rejected", detail, actor, now_iso()),
+            )
+            conn.commit()
+            raise ValueError("签收锁已冻结，正式证禁回褪可改态")
         conn.execute(
             "UPDATE tan_cert SET status=?, updated_at=? WHERE id=?",
             (status, now_iso(), item_id),
@@ -72,6 +89,160 @@ def update_status(item_id: int, status: str, actor: str) -> dict[str, Any]:
     if not item:
         raise ValueError("记录不存在")
     return item
+
+
+def sign_off(
+    item_id: int,
+    actor: str,
+    *,
+    handover_no: str = "",
+    reason: str = "",
+) -> dict[str, Any]:
+    """客商交接单签收：落签收锁，证面保持外发形态，三册同挂冻结锁。"""
+    if not actor:
+        raise ValueError("签收人不能为空")
+    reason = (reason or "").strip() or "客商交接单已签收"
+    handover_no = (handover_no or "").strip() or "未记交接单号"
+    ts = now_iso()
+    with connect() as conn:
+        old = conn.execute("SELECT * FROM tan_cert WHERE id=?", (item_id,)).fetchone()
+        old = dict(old) if old else None
+        if not old:
+            raise ValueError("记录不存在")
+        if str(old.get("status") or "") not in OUTBOUND_STATUSES:
+            raise ValueError("非外发正式证不得签收")
+        conn.execute(
+            "INSERT OR IGNORE INTO cert_sign_off(cert_id, cert_no, drum_no, handover_no, actor, freeze_reason, created_at) "
+            "VALUES (?,?,?,?,?,?,?)",
+            (item_id, old.get("cert_no"), old.get("drum_no"), handover_no, actor, reason, ts),
+        )
+        conn.execute(
+            "UPDATE tan_cert SET signed_at=COALESCE(signed_at, ?), frozen=1, freeze_reason=?, handover_no=?, updated_at=? WHERE id=?",
+            (ts, reason, handover_no, ts, item_id),
+        )
+        conn.commit()
+    audit("tan_cert", item_id, "sign_off", f"客商交接单签收|交接单={handover_no}|{reason}", actor)
+    item = get_item(item_id)
+    if not item:
+        raise ValueError("记录不存在")
+    return item
+
+
+def request_revert(
+    item_id: int,
+    actor: str,
+    *,
+    reason: str = "",
+    handover_no: str = "",
+) -> dict[str, Any]:
+    """乙：回褪心愿走旁路队列，封物化撤证包；主证档维持外发形态。"""
+    if not actor:
+        raise ValueError("回褪人不能为空")
+    reason = (reason or "").strip() or "文控申请回褪"
+    # 回褪争用经鞣革总闸按证号串行：同号外发证至多一路进入封包事务
+    from services.tan_gate import admit_revert
+
+    with admit_revert(item_id, actor) as conn:
+        old = conn.execute("SELECT * FROM tan_cert WHERE id=?", (item_id,)).fetchone()
+        old = dict(old) if old else None
+        if not old:
+            raise ValueError("记录不存在")
+        if not old.get("frozen"):
+            raise ValueError("未签收的证不得申请撤证；请直接走回褪写口")
+        pkg_reason = "撤证旁路包：回褪心愿已封，主证维持外发"
+        freeze_reason = str(old.get("freeze_reason") or "")
+        if "回褪" not in freeze_reason:
+            freeze_reason = (freeze_reason + "｜" + pkg_reason).strip("｜")
+        payload = json.dumps(
+            {
+                "cert_no": old.get("cert_no"),
+                "drum_no": old.get("drum_no"),
+                "status": old.get("status"),
+                "signed_at": old.get("signed_at"),
+                "handover_no": old.get("handover_no"),
+                "reason": reason,
+            },
+            ensure_ascii=False,
+        )
+        ts = now_iso()
+        cur = conn.execute(
+            "INSERT INTO cert_revoke_pkg(cert_id, cert_no, drum_no, actor, reason, handover_no, state, payload, created_at, sealed_at) "
+            "VALUES (?,?,?,?,?,?,?,?,?,?)",
+            (item_id, old.get("cert_no"), old.get("drum_no"), actor, reason,
+             handover_no or old.get("handover_no") or "", "已封", payload, ts, ts),
+        )
+        conn.execute(
+            "UPDATE tan_cert SET freeze_reason=?, updated_at=? WHERE id=?",
+            (freeze_reason, ts, item_id),
+        )
+        conn.commit()
+        pkg_id = int(cur.lastrowid)
+    audit("tan_cert", item_id, "revert_bypass", f"回褪旁路包#{pkg_id}|{reason}", actor)
+    pkg = _get_package(pkg_id)
+    return {"mode": "bypass", "package": pkg, "item": get_item(item_id)}
+
+
+def _get_package(pkg_id: int) -> dict[str, Any]:
+    with connect() as conn:
+        r = conn.execute("SELECT * FROM cert_revoke_pkg WHERE id=?", (pkg_id,)).fetchone()
+    return dict(r) if r else {}
+
+
+def cert_detail(item_id: int) -> dict[str, Any]:
+    """证印详情：冻结缘由写证面，三册冻结锁同显。"""
+    item = get_item(item_id)
+    if not item:
+        raise ValueError("记录不存在")
+    with connect() as conn:
+        pkgs = conn.execute(
+            "SELECT * FROM cert_revoke_pkg WHERE cert_id=? ORDER BY id DESC", (item_id,)
+        ).fetchall()
+    frozen = bool(item.get("frozen"))
+    freeze_reason = str(item.get("freeze_reason") or "")
+    if not frozen:
+        freeze_reason = "未签收：可改态"
+    return {
+        "item": item,
+        "frozen": frozen,
+        "freeze_reason": freeze_reason,
+        "signed_at": item.get("signed_at"),
+        "handover_no": item.get("handover_no"),
+        "packages": [dict(r) for r in pkgs],
+        "locks": [
+            {"name": "出库交接条", "locked": frozen},
+            {"name": "客商复核名册", "locked": frozen},
+            {"name": "烘干挂靠额度", "locked": frozen or bool(pkgs)},
+        ],
+    }
+
+
+def outbound_cert_set() -> list[dict[str, Any]]:
+    """现行读轨：只认签收外发正式证；回褪/降级证不得混入。"""
+    with connect() as conn:
+        rows = conn.execute(
+            "SELECT * FROM tan_cert WHERE status IN ('正式','已签发') ORDER BY id DESC"
+        ).fetchall()
+    return [dict(r) for r in rows]
+
+
+def history_cert_set() -> list[dict[str, Any]]:
+    """只读历史层：已封撤证包清单，不进现行读轨。"""
+    with connect() as conn:
+        rows = conn.execute(
+            "SELECT * FROM cert_revoke_pkg WHERE state='已封' ORDER BY id DESC"
+        ).fetchall()
+    return [dict(r) for r in rows]
+
+
+def chrome_archive() -> dict[str, Any]:
+    """铬浴归档：恒指外发证集合，不随回褪心愿改指。"""
+    outbound = outbound_cert_set()
+    return {
+        "title": "铬浴归档",
+        "ref_set": "外发证集合",
+        "cert_nos": [r.get("cert_no") for r in outbound],
+        "count": len(outbound),
+    }
 
 
 def search_keyword(kw: str) -> list[dict[str, Any]]:

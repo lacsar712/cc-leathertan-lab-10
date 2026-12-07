@@ -128,6 +128,12 @@ def handle(method: str, path: str, body: dict | None, cookies: dict, headers: di
         except PermissionError:
             return json_bytes({"error": "未登录"}, 401) + (None, None, None)
         return json_bytes(gate.board()) + (None, None, None)
+    if method == "GET" and path == "/api/gate/station-verify":
+        try:
+            require_login(req)
+        except PermissionError:
+            return json_bytes({"error": "未登录"}, 401) + (None, None, None)
+        return json_bytes(gate.station_verify()) + (None, None, None)
 
     from services import API_MAP
     for slug, modname in API_MAP.items():
@@ -146,6 +152,14 @@ def handle(method: str, path: str, body: dict | None, cookies: dict, headers: di
                 return json_bytes({"error": "未登录"}, 401) + (None, None, None)
             svc = import_module(f"services.{modname}")
             return json_bytes(svc.summarize()) + (None, None, None)
+        if slug == "dries" and path in (base + "/hang-board", base + "/hang-quota") and method == "GET":
+            try:
+                require_login(req)
+            except PermissionError:
+                return json_bytes({"error": "未登录"}, 401) + (None, None, None)
+            svc = import_module(f"services.{modname}")
+            fn = svc.hang_board if path.endswith("hang-board") else svc.hang_quota
+            return json_bytes(fn()) + (None, None, None)
         if path == base and method == "POST":
             try:
                 u = require_write(req)
@@ -174,5 +188,52 @@ def handle(method: str, path: str, body: dict | None, cookies: dict, headers: di
             except ValueError as e:
                 return json_bytes({"error": str(e)}, 400) + (None, None, None)
             return json_bytes({"item": item}) + (None, None, None)
+        if slug == "certs" and path.startswith(base + "/") and method == "POST":
+            # 证印主册专用写口：签收锁 / 回褪旁路 / 证印详情
+            parts = path.strip("/").split("/")
+            if len(parts) >= 4 and parts[3] in ("signoff", "revert"):
+                try:
+                    u = require_write(req)
+                except PermissionError as e:
+                    return json_bytes({"error": str(e)}, 403) + (None, None, None)
+                try:
+                    item_id = int(parts[2])
+                except Exception:
+                    return json_bytes({"error": "bad id"}, 400) + (None, None, None)
+                svc = import_module(f"services.{modname}")
+                payload = body or {}
+                try:
+                    if parts[3] == "signoff":
+                        item = svc.sign_off(
+                            item_id,
+                            u["username"],
+                            handover_no=str(payload.get("handover_no") or ""),
+                            reason=str(payload.get("reason") or ""),
+                        )
+                        return json_bytes({"item": item}) + (None, None, None)
+                    out = svc.request_revert(
+                        item_id,
+                        u["username"],
+                        reason=str(payload.get("reason") or ""),
+                        handover_no=str(payload.get("handover_no") or ""),
+                    )
+                except ValueError as e:
+                    msg = str(e)
+                    code = 409 if ("在途撤证包" in msg or "已有" in msg) else 400
+                    return json_bytes({"error": msg}, code) + (None, None, None)
+                return json_bytes(out) + (None, None, None)
+        if slug == "certs" and method == "GET" and path.startswith(base + "/"):
+            parts = path.strip("/").split("/")
+            if len(parts) == 3 and parts[2].isdigit():
+                try:
+                    require_login(req)
+                except PermissionError:
+                    return json_bytes({"error": "未登录"}, 401) + (None, None, None)
+                svc = import_module(f"services.{modname}")
+                try:
+                    detail = svc.cert_detail(int(parts[2]))
+                except ValueError as e:
+                    return json_bytes({"error": str(e)}, 404) + (None, None, None)
+                return json_bytes(detail) + (None, None, None)
 
     return 404, b"not found", "text/plain", None, None, None

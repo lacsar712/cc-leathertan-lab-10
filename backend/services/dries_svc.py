@@ -91,6 +91,82 @@ def summarize() -> dict[str, Any]:
     return {"title": "干燥定型", "total": len(rows), "by_status": by}
 
 
+def _cert_index() -> dict[str, dict[str, Any]]:
+    """按烘缸号归集鞣制证：挂靠灯的证源，跨表联查证印主册。"""
+    with connect() as conn:
+        rows = conn.execute("SELECT * FROM tan_cert ORDER BY id DESC").fetchall()
+        pkgs = conn.execute(
+            "SELECT cert_no, state FROM cert_revoke_pkg WHERE state='已封' ORDER BY id DESC"
+        ).fetchall()
+    latest: dict[str, dict[str, Any]] = {}
+    for r in rows:
+        latest.setdefault(str(r["drum_no"]), dict(r))
+    revoked = {str(r["cert_no"]) for r in pkgs}
+    return {"latest": latest, "revoked": revoked}
+
+
+def hang_board() -> dict[str, Any]:
+    """烘干挂靠灯：回褪/签收证显冻结锁，绝不涂成已解绑绿。"""
+    idx = _cert_index()
+    latest, revoked = idx["latest"], idx["revoked"]
+    items = []
+    for dry in list_items(500):
+        drum_no = str(dry.get("drum_no") or "")
+        cert = latest.get(drum_no)
+        if not cert:
+            items.append({
+                "dry_no": dry.get("dry_no"),
+                "drum_no": drum_no,
+                "cert_no": "",
+                "locked": False,
+                "state": "无挂靠证",
+                "color": "warn",
+            })
+            continue
+        frozen = bool(cert.get("frozen"))
+        in_pkg = str(cert.get("cert_no")) in revoked
+        if frozen or in_pkg:
+            items.append({
+                "dry_no": dry.get("dry_no"),
+                "drum_no": drum_no,
+                "cert_no": cert.get("cert_no"),
+                "locked": True,
+                "state": "冻结锁",
+                "color": "warn",
+            })
+        else:
+            items.append({
+                "dry_no": dry.get("dry_no"),
+                "drum_no": drum_no,
+                "cert_no": cert.get("cert_no"),
+                "locked": False,
+                "state": "已挂靠",
+                "color": "ok",
+            })
+    locked = sum(1 for x in items if x["locked"])
+    return {"title": "烘干挂靠册", "items": items, "locked": locked}
+
+
+def hang_quota() -> dict[str, Any]:
+    """烘干挂靠额度：签收/回褪证占用锁定额度，单列显示。"""
+    idx = _cert_index()
+    latest, revoked = idx["latest"], idx["revoked"]
+    locked_certs = 0
+    revoked_certs = 0
+    for cert in latest.values():
+        if cert.get("frozen"):
+            locked_certs += 1
+        if str(cert.get("cert_no")) in revoked:
+            revoked_certs += 1
+    return {
+        "title": "烘干挂靠额度",
+        "locked_certs": locked_certs,
+        "revoked_certs": revoked_certs,
+        "free_certs": max(0, len(latest) - locked_certs),
+        "note": "回褪证挂靠额度保持冻结锁，不释放为已解绑。",
+    }
+
+
 def page_bundle() -> dict[str, Any]:
     return {
         "service": "dries_svc.py",
